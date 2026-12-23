@@ -1,0 +1,35 @@
+# Publishes the image behind the "Connect Google Cloud" button in Clouma: Google's own Cloud Shell image plus google/cloudshell_open.
+name: Publish Google connect image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Image tag, for example v1
+        required: true
+        default: v1
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Add the setup program to Google's Cloud Shell image
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo 'The tag has characters that are not allowed.'; exit 1; }
+          go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          # /bin is a link to /usr/bin in Google's image, so the file goes to usr/bin. The base image is never unpacked here.
+          tar --owner=0 --group=0 --mode=0755 --transform='s|.*/|usr/bin/|' -cf /tmp/layer.tar google/cloudshell_open
+          printf '%s' "$GH_TOKEN" | crane auth login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          crane append -b gcr.io/cloudshell-images/cloudshell:latest -f /tmp/layer.tar -t "ghcr.io/clouma/connect-google:$TAG"
+          echo "ghcr.io/clouma/connect-google:$TAG $(crane digest "ghcr.io/clouma/connect-google:$TAG")" >> "$GITHUB_STEP_SUMMARY"

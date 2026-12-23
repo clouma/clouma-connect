@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Clouma: the setup program behind "Connect Google Cloud" (docs/architecture/GCP-CONNECT-DESIGN.md).
+#
+# Google Cloud Shell runs /bin/cloudshell_open by itself when the customer opens Clouma's link and trusts this image. The program runs
+# in the CUSTOMER's own Google session. It holds no secret and changes nothing by itself: it waits until they authorize Cloud Shell,
+# then downloads this connection's setup script from Clouma and runs it. That script (read-only access, one project) is the same one
+# the "paste a command" way uses.
+#
+# The link carries "<staging|prod>.<one-time token>" as the branch name, which Google passes as --git_branch. Only two Clouma
+# addresses can ever be contacted, and a value that does not match the pattern stops the program.
+
+set -u
+
+readonly METADATA="${CLOUMA_METADATA_URL:-http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/}"
+readonly WAIT_TRIES="${CLOUMA_WAIT_TRIES:-150}"
+readonly WAIT_SECONDS="${CLOUMA_WAIT_SECONDS:-2}"
+
+say() { printf '%s\n' "$*"; }
+
+# Tells the Cloud Shell page that the start finished, so it stops showing its own progress. 1 = started, 0 = not.
+signal_page() {
+  local message="[null,null,null,[null,null,null,null,[$1]]]"
+  { exec 3<>/dev/tcp/localhost/8998 && printf '%d\n%s' "${#message}" "$message" >&3; exec 3>&-; } 2>/dev/null || true
+}
+
+stop() {
+  signal_page 0
+  printf '\n%s\n' "$*" >&2
+  exit 1
+}
+
+# Accepts --name=value and --name value. Everything Google adds that this program does not need is ignored.
+read_link() {
+  local value=''
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --git_branch=* | --context=*) value="${1#*=}" ;;
+      --git_branch | --context) value="${2:-}"; [ "$#" -gt 1 ] && shift ;;
+    esac
+    [ -n "$value" ] && break
+    shift
+  done
+  printf '%s' "$value"
+}
+
+main() {
+  local link origin token script n
+  say 'Clouma: connect Google Cloud (read-only)'
+
+  [ "${TRUSTED_ENVIRONMENT:-}" = 'true' ] ||
+    stop 'Google opened this window without your sign-in, because "Trust repo and image" was not ticked. Nothing was changed. Go back to Clouma, press "Connect Google Cloud" again and tick that box.'
+
+  link="$(read_link "$@")"
+  [[ "$link" =~ ^(staging|prod)\.([0-9a-f-]{36}\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43})$ ]] ||
+    stop 'This link is not complete. Nothing was changed. Go back to Clouma and press "Connect Google Cloud" again.'
+  token="${BASH_REMATCH[2]}"
+  case "${BASH_REMATCH[1]}" in
+    prod) origin='https://api.clouma.com' ;;
+    staging) origin='https://api-staging.clouma.com' ;;
+  esac
+
+  say 'If Google asks, press Authorize.'
+  n=0
+  until [ -n "$(curl -fsS --max-time 5 -H 'Metadata-Flavor: Google' "$METADATA" 2>/dev/null | tr -d '[:space:]')" ]; do
+    n=$((n + 1))
+    [ "$n" -lt "$WAIT_TRIES" ] || stop 'Google did not get your approval. Nothing was changed. Go back to Clouma and press "Connect Google Cloud" again.'
+    sleep "$WAIT_SECONDS"
+  done
+  signal_page 1
+
+  script="$(curl -fsS --proto '=https' --max-time 30 "$origin/api/v1/onboarding/gcp-connect/$token")" && [ -n "$script" ] ||
+    stop 'Clouma has no connection waiting for this link. It may have expired. Nothing was changed. Go back to Clouma and start again.'
+  exec bash -c "$script"
+}
+
+main "$@"
